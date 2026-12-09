@@ -7,6 +7,7 @@ module.exports = {
     let running = {
       install: info.running("install.js"),
       start: info.running("start.js"),
+      studio: info.running("start_studio.js"),
       update: info.running("update.js"),
       reset: info.running("reset.js"),
       cache: info.running("delete-cache.js")
@@ -19,8 +20,9 @@ module.exports = {
         href: "install.js",
       }]
     } else if (installed) {
-      if (running.start) {
-        let local = info.local("start.js")
+      if (running.start || running.studio) {
+        const script = running.start ? "start.js" : "start_studio.js"
+        let local = info.local(script)
         if (local && local.url) {
           return [{
             default: true,
@@ -30,14 +32,14 @@ module.exports = {
           }, {
             icon: "fa-solid fa-terminal",
             text: "Terminal",
-            href: "start.js",
+            href: script,
           }]
         } else {
           return [{
             default: true,
             icon: "fa-solid fa-terminal",
             text: "Terminal",
-            href: "start.js",
+            href: script,
           }]
         }
       } else if (running.update) {
@@ -67,6 +69,10 @@ module.exports = {
           icon: "fa-solid fa-power-off",
           text: "Start",
           href: "start.js",
+        }, {
+          icon: "fa-solid fa-bolt",
+          text: "<div><strong>Start Fast Studio</strong><div>Compiled FP16 + NVENC video matting UI</div></div>",
+          href: "start_studio.js",
         }, {
           icon: "fa-solid fa-plug",
           text: "Update",

@@ -8,8 +8,9 @@ MatAnyone 2 is a human video matting model: it separates people from the backgro
 
 | Button | Script | What it does |
 |---|---|---|
-| Install | `install.js` | Clones the repo into `app/`, creates the `app/env` virtual environment, installs `matanyone2` (editable) + the gradio demo requirements, then installs the right PyTorch build for your GPU (`torch.js`). |
+| Install | `install.js` | Clones the repo into `app/`, creates the `app/env` virtual environment, installs `matanyone2` (editable) + the gradio demo requirements, then installs the right PyTorch build for your GPU plus Triton (`torch.js`, used by the Fast Studio's `torch.compile`). |
 | Start | `start.js` | Launches the gradio demo on `127.0.0.1` (local only) and shows an **Open Web UI** button. |
+| Start Fast Studio | `start_studio.js` | Launches the **Fast Studio** (`studio/server.py` + `studio/index.html`): a faster video-only UI using the same MatAnyone 2 model. See below. |
 | Update | `update.js` | `git pull` for the launcher and the app, then refreshes the Python dependencies. |
 | Reset | `reset.js` | Deletes `app/` (code, venv **and downloaded models**) so you can reinstall from scratch. |
 | Delete Gradio Cache | `delete-cache.js` | Removes temporary upload/result files gradio keeps in `cache/GRADIO_TEMP_DIR`. |
@@ -30,6 +31,73 @@ Notes:
       - **Zoom for precise points** (launcher addition): use the mouse wheel over the frame to zoom around the cursor (up to 1600%), drag to pan while zoomed, and click to place points as usual. The **− / + / Fit** controls in the bottom-right corner of the frame do the same. Zoom is kept while you add points and resets when a new video/image is loaded.
    3. Click **Video Matting**. The foreground and alpha videos appear on the right and can be downloaded.
 4. Results are also written to `app/hugging_face/results/` (`<name>_fg.mp4`, `<name>_alpha.mp4`).
+
+## Fast Studio (optimised video matting)
+
+**Start Fast Studio** opens a second web UI that ports the inference optimisations of
+[filliptm/matanyone-e-fast-studio](https://github.com/filliptm/matanyone-e-fast-studio) (written for MatAnyone-E) to MatAnyone 2. The model code in `app/` is not modified:
+
+- `torch.compile` (Inductor/Triton) of the 9 heavy submodules, FP16 autocast, `channels_last` (NHWC) layout, and `F.interpolate(mode="area")` swapped for an equivalent average pooling so the compiled graphs have no breaks.
+- One persistent GPU worker thread for every job, so cuDNN/Inductor stay warm between runs.
+- Frames are streamed instead of held in RAM. Decoding runs in a background thread, the green-screen composite is made on the GPU, and two `h264_nvenc` encoders write the alpha and green-screen videos in parallel. Without NVENC it falls back to `libx264`.
+- On-demand transparent export: WebM VP9 with alpha (plays in the browser) or ProRes 4444 (`.mov`, for DaVinci/Premiere).
+- First-frame masking uses the SAM `vit_h` checkpoint that the Gradio demo already downloads. The frame is embedded once at upload, so each click only runs the SAM decoder (~20–45 ms).
+- Mouse-wheel zoom and drag-to-pan on the masking frame, the same as `zoom.js` in the Gradio demo.
+
+MatAnyone-E's model changes (sparse memory propagation, depthwise decoder) are not included because they need MatAnyone-E's own weights.
+
+Measured on an RTX 5090 with the 1080p sample (96 frames, 1920×1088), including decoding and encoding both output videos:
+
+| Pipeline | Total time | Model speed | Alpha difference vs Gradio |
+|---|---:|---:|---:|
+| Gradio demo inference path (fp16 autocast, CPU compositing, imageio encode) | 22–32 s | – | reference |
+| Fast Studio, eager | 6.4 s | 17 FPS | – |
+| Fast Studio, compiled (warm) | **5.3 s** | **21.5 FPS** | 0.58×10⁻³ MAD |
+
+Notes:
+
+- **The first compiled run per resolution/profile takes ~1–2 min** because Triton kernels are compiled. Later runs are fast, and kernels are cached on disk across restarts. Pick **Eager** if you only need one quick run.
+- Profiles: **Max Quality** uses the original MatAnyone 2 settings. **Turbo** writes to memory less often (`mem_every 15`, `top_k 16`, 4 warmup steps) and runs about 15% faster with a small quality cost (1.5×10⁻³ MAD). **Ultra Fast** processes at 720p (≈57 model FPS on the 1080p sample).
+- Results go to `outputs/studio/<session>/`: `alpha_*.mp4`, `greenscreen_*.mp4`, `rgba_*.webm|mov`, plus the first-frame `mask.png`.
+- Compile needs an NVIDIA GPU with Triton (installed by **Install**). If you installed before this was added, click **Install** again, or the Studio will run in eager mode. On other devices it runs eager, and with no NVENC it encodes with libx264.
+- The Studio handles one target per video. Use the Gradio UI for images, several targets, or the MatAnyone v1 model.
+
+### Fast Studio HTTP API
+
+The Studio uses plain JSON endpoints (base URL = the **Open Web UI** URL):
+
+```bash
+B=http://127.0.0.1:<port>
+curl -F "file=@clip.mp4" $B/api/upload                       # -> {"session_id": ...}
+curl -X POST $B/api/mask -H "Content-Type: application/json" \
+  -d '{"session_id":"<sid>","points":[{"x":960,"y":540,"label":1}]}'   # label 1 = include, 0 = exclude (pixel coords)
+curl -X POST $B/api/matte -H "Content-Type: application/json" \
+  -d '{"session_id":"<sid>","profile":"lossless","use_compile":true}'  # -> {"job_id": ...}
+curl $B/api/jobs/<job_id>                                     # poll; "outputs" has the file URLs when complete
+curl -X POST $B/api/export_rgba -H "Content-Type: application/json" -d '{"session_id":"<sid>","rgba_format":"webm"}'
+```
+
+```python
+import requests, time
+B = "http://127.0.0.1:<port>"
+sid = requests.post(f"{B}/api/upload", files={"file": open("clip.mp4", "rb")}).json()["session_id"]
+requests.post(f"{B}/api/mask", json={"session_id": sid, "points": [{"x": 960, "y": 540, "label": 1}]})
+job = requests.post(f"{B}/api/matte", json={"session_id": sid, "profile": "lossless"}).json()
+while (j := requests.get(f"{B}/api/jobs/{job['job_id']}").json())["status"] not in ("complete", "failed"):
+    time.sleep(1)
+print(j["message"], {k: B + v for k, v in j["outputs"].items() if k.endswith("_url")})
+```
+
+```javascript
+const B = "http://127.0.0.1:<port>";
+const fd = new FormData(); fd.append("file", fileBlob, "clip.mp4");
+const { session_id } = await (await fetch(`${B}/api/upload`, { method: "POST", body: fd })).json();
+const post = (u, b) => fetch(B + u, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then(r => r.json());
+await post("/api/mask", { session_id, points: [{ x: 960, y: 540, label: 1 }] });
+const { job_id } = await post("/api/matte", { session_id, profile: "turbo" });
+const es = new EventSource(`${B}/api/jobs/${job_id}/events`);   // live progress (SSE)
+es.onmessage = (e) => { const d = JSON.parse(e.data); if (d.status === "complete") { es.close(); console.log(d.outputs); } };
+```
 
 ## Programmatic access
 
@@ -94,4 +162,4 @@ For batch/automated matting, the CLI or Python API above is simpler than driving
 
 ## License
 
-MatAnyone 2 is released under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt) (non-commercial). Check it before using the outputs commercially.
+MatAnyone 2 is released under the [NTU S-Lab License 1.0](https://github.com/pq-yang/MatAnyone2/blob/main/LICENSE.txt) (non-commercial). Check it before using the outputs commercially. The Fast Studio code (`studio/`) is adapted from [matanyone-e-fast-studio](https://github.com/filliptm/matanyone-e-fast-studio), which uses the same S-Lab License 1.0.
