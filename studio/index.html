@@ -104,6 +104,14 @@
       padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); color: #cdd5e6;
     }
 
+    .scrub { display: none; flex-direction: column; gap: 6px; }
+    .scrub.visible { display: flex; }
+    .scrub .row { flex-wrap: nowrap; }
+    .scrub input[type="range"] { flex: 1; min-width: 0; }
+    .scrub button { padding: 5px 11px; }
+    .scrub .lbl { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .scrub .lbl strong { color: var(--text); }
+    .scrub .hint { font-size: 12px; color: var(--muted); }
     .field { display: flex; flex-direction: column; gap: 6px; }
     .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
     .field label strong { color: var(--text); font-weight: 600; }
@@ -176,7 +184,7 @@
     <section class="card">
       <div class="card-head">
         <div>
-          <div class="card-title">1. First-Frame Subject Masking (SAM)</div>
+          <div class="card-title">1. Subject Masking (SAM)</div>
           <div class="card-sub" id="videoMeta">Upload a clip or load the 1080p sample to start.</div>
         </div>
         <div class="row">
@@ -207,6 +215,16 @@
           <button id="zoomIn" title="Zoom in">+</button>
           <button id="zoomFit" title="Reset zoom">Fit</button>
         </div>
+      </div>
+
+      <div class="scrub" id="scrub">
+        <div class="row">
+          <button id="prevFrame" title="Previous frame">&lsaquo;</button>
+          <input type="range" id="frameSlider" min="0" max="0" value="0" step="1" />
+          <button id="nextFrame" title="Next frame">&rsaquo;</button>
+          <span class="lbl" id="frameLbl">Mask frame <strong>1</strong></span>
+        </div>
+        <div class="hint">Subject not in frame 1? Drag to a frame where they are fully visible, then click on them there.</div>
       </div>
     </section>
 
@@ -239,6 +257,14 @@
           <option value="0" selected>Native (Full Resolution)</option>
           <option value="1080">Cap Short Side @ 1080p</option>
           <option value="720">Cap Short Side @ 720p (Fastest)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label><span>Frames Before the Mask Frame</span><strong id="beforeLbl">Track Backwards</strong></label>
+        <select id="beforeAnchor">
+          <option value="track" selected>Track backwards (subject walks in / is partly visible)</option>
+          <option value="empty">Transparent (subject not in the shot yet)</option>
         </select>
       </div>
 
@@ -322,6 +348,9 @@
       overlayImg: null,
       outputs: null,
       currentView: "green",
+      anchor: 0,       // frame the subject is clicked on (0-based)
+      previewing: false,
+      anchorSeq: 0,
     };
 
     const $ = (id) => document.getElementById(id);
@@ -363,6 +392,7 @@
     $("useNvenc").onchange = (e) => ($("nvencVal").textContent = e.target.value === "1" ? "ON" : "CPU");
     $("maxSize").onchange = (e) => ($("resLbl").textContent = e.target.value === "0" ? "Native" : e.target.value + "p");
     $("useCompile").onchange = (e) => ($("compLbl").textContent = e.target.value === "1" ? "ON (NHWC)" : "Eager");
+    $("beforeAnchor").onchange = (e) => ($("beforeLbl").textContent = e.target.value === "track" ? "Track Backwards" : "Transparent");
     $("profile").onchange = (e) => {
       const map = { lossless: "Max Quality", turbo: "Turbo", ultra720: "Ultra 720p" };
       $("profLbl").textContent = map[e.target.value] || e.target.value;
@@ -404,19 +434,109 @@
       $("undoBtn").disabled = true;
       $("clearBtn").disabled = true;
       $("runBtn").disabled = true;
-      $("statusText").textContent = "Click on the subject on frame 1 to create a SAM mask.";
+      $("statusText").textContent = "Click on the subject to create a SAM mask (or pick another frame below).";
       $("pctText").textContent = "0%";
       $("barFill").style.width = "0%";
+
+      state.anchor = meta.anchor_idx || 0;
+      state.previewing = false;
+      const sl = $("frameSlider");
+      sl.max = Math.max(0, meta.frames - 1);
+      sl.value = state.anchor;
+      $("scrub").classList.toggle("visible", meta.frames > 1);
+      updateFrameLabel(state.anchor);
 
       resetZoom();
       const img = new Image();
       img.onload = () => { state.baseImg = img; renderCanvas(); };
-      img.src = meta.frame0_url;
+      img.src = meta.anchor_url || meta.frame0_url;
     }
+
+    // ---- Mask frame picker: scrub with fast previews, then commit the exact frame on release.
+    function updateFrameLabel(idx) {
+      const s = state.session;
+      if (!s) return;
+      const t = (idx / (s.fps || 24)).toFixed(2);
+      $("frameLbl").innerHTML = `Mask frame <strong>${idx + 1}</strong> / ${s.frames} · ${t}s`;
+    }
+
+    let previewBusy = false, previewWanted = null;
+    function requestPreview(idx) {
+      previewWanted = idx;
+      if (previewBusy) return;
+      previewBusy = true;
+      const want = idx;
+      const img = new Image();
+      img.onload = img.onerror = () => {
+        previewBusy = false;
+        if (state.previewing && img.naturalWidth) {
+          state.baseImg = img;
+          state.overlayImg = null;
+          renderCanvas();
+        }
+        if (previewWanted !== want && state.previewing) requestPreview(previewWanted);
+      };
+      img.src = `/api/session/${state.session.session_id}/preview/${want}.jpg`;
+    }
+
+    async function commitAnchor(idx) {
+      if (!state.session) return;
+      idx = Math.max(0, Math.min(Number($("frameSlider").max), idx));
+      $("frameSlider").value = idx;
+      updateFrameLabel(idx);
+      const seq = ++state.anchorSeq;
+      state.previewing = true; // block clicks until the exact frame is loaded
+      state.points = [];
+      state.overlayImg = null;
+      $("undoBtn").disabled = true;
+      $("clearBtn").disabled = true;
+      $("runBtn").disabled = true;
+      $("statusText").textContent = `Loading frame ${idx + 1} and embedding it for SAM...`;
+      const r = await fetch("/api/anchor", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: state.session.session_id, frame: idx }),
+      });
+      if (seq !== state.anchorSeq) return; // a newer pick superseded this one
+      if (!r.ok) {
+        const err = await r.json().catch(() => ({}));
+        $("statusText").textContent = err.detail || "Could not load that frame.";
+        state.previewing = false;
+        return;
+      }
+      const meta = await r.json();
+      state.anchor = meta.anchor_idx;
+      const img = new Image();
+      img.onload = () => {
+        if (seq !== state.anchorSeq) return;
+        state.baseImg = img;
+        state.previewing = false;
+        renderCanvas();
+        $("statusText").textContent = `Frame ${idx + 1} ready. Click on the subject to create a SAM mask.`;
+      };
+      img.src = meta.anchor_url + `?t=${Date.now()}`;
+    }
+
+    $("frameSlider").addEventListener("input", (e) => {
+      if (!state.session) return;
+      state.previewing = true;
+      state.anchorSeq++; // cancel any in-flight commit
+      const idx = Number(e.target.value);
+      updateFrameLabel(idx);
+      requestPreview(idx);
+    });
+    $("frameSlider").addEventListener("change", (e) => commitAnchor(Number(e.target.value)));
+    // Dragged away and back to the same frame: no "change" event, so restore the committed frame here.
+    $("frameSlider").addEventListener("pointerup", (e) => {
+      if (state.previewing && Number(e.target.value) === state.anchor) commitAnchor(state.anchor);
+    });
+    $("prevFrame").onclick = () => commitAnchor(Number($("frameSlider").value) - 1);
+    $("nextFrame").onclick = () => commitAnchor(Number($("frameSlider").value) + 1);
 
     $("changeVidBtn").onclick = () => {
       $("dropzone").style.display = "block";
       $("canvasWrap").classList.remove("visible");
+      $("scrub").classList.remove("visible");
       $("changeVidBtn").style.display = "none";
     };
 
@@ -479,7 +599,7 @@
     }
 
     function addCanvasPoint(e, label) {
-      if (!state.baseImg) return;
+      if (!state.baseImg || state.previewing) return;
       const rect = canvas.getBoundingClientRect();
       const x = (e.clientX - rect.left) * (canvas.width / rect.width);
       const y = (e.clientY - rect.top) * (canvas.height / rect.height);
@@ -594,6 +714,7 @@
           r_erode: Number($("erode").value),
           r_dilate: Number($("dilate").value),
           use_nvenc: $("useNvenc").value === "1",
+          before_anchor: $("beforeAnchor").value,
         }),
       });
       if (!r.ok) {
@@ -620,7 +741,8 @@
           $("msStat").textContent = `${m.median_ms} ms`;
           $("vramStat").textContent = `${m.peak_vram_gb} GB`;
           state.outputs = d.outputs;
-          $("outMeta").textContent = `${m.frames} frames @ ${m.width}×${m.height} · ${m.wall_s}s E2E (${m.e2e_fps} E2E FPS) · ${m.fps} model FPS (${m.median_ms} ms/f) · ${m.peak_vram_gb} GB VRAM · saved in ${d.outputs.folder}`;
+          const anchorNote = m.mask_frame ? `mask on frame ${m.mask_frame + 1} (earlier frames ${m.before_mask_frame}) · ` : "";
+          $("outMeta").textContent = `${anchorNote}${m.frames} frames @ ${m.width}×${m.height} · ${m.wall_s}s E2E (${m.e2e_fps} E2E FPS) · ${m.fps} model FPS (${m.median_ms} ms/f) · ${m.peak_vram_gb} GB VRAM · saved in ${d.outputs.folder}`;
           $("dlBar").innerHTML = `
             <a class="dl-btn" href="${d.outputs.alpha_url}" download="${d.outputs.alpha_name}">Download Alpha Matte (.mp4)</a>
             <a class="dl-btn" href="${d.outputs.green_url}" download="${d.outputs.green_name}">Download Green-Screen (.mp4)</a>

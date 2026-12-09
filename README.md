@@ -28,6 +28,7 @@ Notes:
 3. In the **Video** tab (or **Image** tab):
    1. Upload a video and click **Load Video**.
    2. Click on the person in the first frame to add positive points (switch to *Negative* to exclude areas). Click **Add Mask** for each target; add several masks for multiple people.
+      - **Subject not in the first frame?** Drag the **Start Frame** slider (under the video) to a frame where the person is visible, then click on them there. Matting starts at that frame, so the frames before it are left out of the result. To keep the full length, use the Fast Studio instead (see below).
       - **Zoom for precise points** (launcher addition): use the mouse wheel over the frame to zoom around the cursor (up to 1600%), drag to pan while zoomed, and click to place points as usual. The **− / + / Fit** controls in the bottom-right corner of the frame do the same. Zoom is kept while you add points and resets when a new video/image is loaded.
    3. Click **Video Matting**. The foreground and alpha videos appear on the right and can be downloaded.
 4. Results are also written to `app/hugging_face/results/` (`<name>_fg.mp4`, `<name>_alpha.mp4`).
@@ -41,7 +42,12 @@ Notes:
 - One persistent GPU worker thread for every job, so cuDNN/Inductor stay warm between runs.
 - Frames are streamed instead of held in RAM. Decoding runs in a background thread, the green-screen composite is made on the GPU, and two `h264_nvenc` encoders write the alpha and green-screen videos in parallel. Without NVENC it falls back to `libx264`.
 - On-demand transparent export: WebM VP9 with alpha (plays in the browser) or ProRes 4444 (`.mov`, for DaVinci/Premiere).
-- First-frame masking uses the SAM `vit_h` checkpoint that the Gradio demo already downloads. The frame is embedded once at upload, so each click only runs the SAM decoder (~20–45 ms).
+- Masking uses the SAM `vit_h` checkpoint that the Gradio demo already downloads. The mask frame is embedded once, so each click only runs the SAM decoder (~20–45 ms).
+- **Mask on any frame.** If the person is not in the first frame (they walk in, or appear after a cut), drag the timeline under the image to a frame where they are fully visible (or step with **‹ ›**), then click on them there. **Frames Before the Mask Frame** decides what happens earlier in the clip:
+  - **Track backwards** (default): MatAnyone 2 also runs from the mask frame back to frame 1, so a person who is partly visible while entering is matted too. If they are not in the shot at all, their alpha stays empty.
+  - **Transparent**: earlier frames get an empty alpha and no model time. Use this after a hard cut, or if backward tracking picks up something you don't want.
+
+  Outputs always keep the full length of the source, so they stay in sync with it and its audio. Frames before the mask frame are held in RAM while the backward pass runs (about 6 MB per 1080p frame). On long clips, cap the working resolution.
 - Mouse-wheel zoom and drag-to-pan on the masking frame, the same as `zoom.js` in the Gradio demo.
 
 MatAnyone-E's model changes (sparse memory propagation, depthwise decoder) are not included because they need MatAnyone-E's own weights.
@@ -58,7 +64,7 @@ Notes:
 
 - **The first compiled run per resolution/profile takes ~1–2 min** because Triton kernels are compiled. Later runs are fast, and kernels are cached on disk across restarts. Pick **Eager** if you only need one quick run.
 - Profiles: **Max Quality** uses the original MatAnyone 2 settings. **Turbo** writes to memory less often (`mem_every 15`, `top_k 16`, 4 warmup steps) and runs about 15% faster with a small quality cost (1.5×10⁻³ MAD). **Ultra Fast** processes at 720p (≈57 model FPS on the 1080p sample).
-- Results go to `outputs/studio/<session>/`: `alpha_*.mp4`, `greenscreen_*.mp4`, `rgba_*.webm|mov`, plus the first-frame `mask.png`.
+- Results go to `outputs/studio/<session>/`: `alpha_*.mp4`, `greenscreen_*.mp4`, `rgba_*.webm|mov`, plus the SAM `mask.png` and the chosen `anchor_<frame>.png`.
 - Compile needs an NVIDIA GPU with Triton (installed by **Install**). If you installed before this was added, click **Install** again, or the Studio will run in eager mode. On other devices it runs eager, and with no NVENC it encodes with libx264.
 - The Studio handles one target per video. Use the Gradio UI for images, several targets, or the MatAnyone v1 model.
 
@@ -69,10 +75,12 @@ The Studio uses plain JSON endpoints (base URL = the **Open Web UI** URL):
 ```bash
 B=http://127.0.0.1:<port>
 curl -F "file=@clip.mp4" $B/api/upload                       # -> {"session_id": ...}
+curl -X POST $B/api/anchor -H "Content-Type: application/json" \
+  -d '{"session_id":"<sid>","frame":120}'                    # optional: mask on frame 120 (0-based) instead of frame 0
 curl -X POST $B/api/mask -H "Content-Type: application/json" \
   -d '{"session_id":"<sid>","points":[{"x":960,"y":540,"label":1}]}'   # label 1 = include, 0 = exclude (pixel coords)
 curl -X POST $B/api/matte -H "Content-Type: application/json" \
-  -d '{"session_id":"<sid>","profile":"lossless","use_compile":true}'  # -> {"job_id": ...}
+  -d '{"session_id":"<sid>","profile":"lossless","use_compile":true,"before_anchor":"track"}'  # "track" | "empty"; -> {"job_id": ...}
 curl $B/api/jobs/<job_id>                                     # poll; "outputs" has the file URLs when complete
 curl -X POST $B/api/export_rgba -H "Content-Type: application/json" -d '{"session_id":"<sid>","rgba_format":"webm"}'
 ```
@@ -81,8 +89,9 @@ curl -X POST $B/api/export_rgba -H "Content-Type: application/json" -d '{"sessio
 import requests, time
 B = "http://127.0.0.1:<port>"
 sid = requests.post(f"{B}/api/upload", files={"file": open("clip.mp4", "rb")}).json()["session_id"]
+requests.post(f"{B}/api/anchor", json={"session_id": sid, "frame": 120})  # person only appears later in the clip
 requests.post(f"{B}/api/mask", json={"session_id": sid, "points": [{"x": 960, "y": 540, "label": 1}]})
-job = requests.post(f"{B}/api/matte", json={"session_id": sid, "profile": "lossless"}).json()
+job = requests.post(f"{B}/api/matte", json={"session_id": sid, "profile": "lossless", "before_anchor": "track"}).json()
 while (j := requests.get(f"{B}/api/jobs/{job['job_id']}").json())["status"] not in ("complete", "failed"):
     time.sleep(1)
 print(j["message"], {k: B + v for k, v in j["outputs"].items() if k.endswith("_url")})
@@ -93,6 +102,7 @@ const B = "http://127.0.0.1:<port>";
 const fd = new FormData(); fd.append("file", fileBlob, "clip.mp4");
 const { session_id } = await (await fetch(`${B}/api/upload`, { method: "POST", body: fd })).json();
 const post = (u, b) => fetch(B + u, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then(r => r.json());
+await post("/api/anchor", { session_id, frame: 120 });          // optional: pick the mask frame
 await post("/api/mask", { session_id, points: [{ x: 960, y: 540, label: 1 }] });
 const { job_id } = await post("/api/matte", { session_id, profile: "turbo" });
 const es = new EventSource(`${B}/api/jobs/${job_id}/events`);   // live progress (SSE)

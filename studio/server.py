@@ -8,8 +8,10 @@ Port of the inference optimisations from https://github.com/filliptm/matanyone-e
   - one persistent GPU worker thread for all matting jobs (no per-job cuDNN/Inductor re-tuning)
   - threaded frame prefetch (pinned H2D), GPU-side compositing, async dual h264_nvenc encoders
   - on-demand transparent RGBA export (WebM VP9 alpha / ProRes 4444)
-  - first-frame masking with SAM (vit_h, the checkpoint the Gradio demo already uses); the image
-    embedding is computed once per video, so each click only runs the light mask decoder
+  - SAM masking (vit_h, the checkpoint the Gradio demo already uses) on any frame of the clip, so a
+    subject that is not in the first frame can be picked where it is visible; frames before that
+    "mask frame" are tracked backwards (or left transparent). The SAM image embedding is computed
+    once per mask frame, so each click only runs the light mask decoder
 
 Run from the app/ folder:  python ../studio/server.py [--port N]
 Personal / non-commercial use (NTU S-Lab License 1.0, same as MatAnyone 2).
@@ -38,7 +40,7 @@ import torch
 import torch.nn.functional as F
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from hydra.core.global_hydra import GlobalHydra
 from imageio_ffmpeg import get_ffmpeg_exe
 from PIL import Image
@@ -136,9 +138,9 @@ _MATTE_WORKER_LOCK = threading.Lock()
 def _matte_worker_loop() -> None:
     # All matting runs on this one thread: cuDNN autotune and Inductor state stay warm between jobs.
     while True:
-        jid, req = _MATTE_QUEUE.get()
+        jid, req, snap = _MATTE_QUEUE.get()
         try:
-            _run_matting_job(jid, req)
+            _run_matting_job(jid, req, snap)
         finally:
             _MATTE_QUEUE.task_done()
 
@@ -200,13 +202,37 @@ def get_sam():
 
 
 def _sam_for_session(sid: str):
-    """Returns the SAM predictor holding the embedding of this session's first frame."""
+    """Returns the SAM predictor holding the embedding of this session's mask frame."""
     predictor = get_sam()
-    if _MODELS["sam_sid"] != sid:
-        frame0 = np.array(Image.open(Path(_SESSIONS[sid]["dir"]) / "frame0.png").convert("RGB"))
-        predictor.set_image(frame0)
-        _MODELS["sam_sid"] = sid
+    sess = _SESSIONS[sid]
+    key = (sid, sess["anchor_idx"])
+    if _MODELS["sam_sid"] != key:
+        anchor = np.array(Image.open(sess["anchor_png"]).convert("RGB"))
+        predictor.set_image(anchor)
+        _MODELS["sam_sid"] = key
     return predictor
+
+
+def _read_frame_exact(video_path: Path, idx: int) -> np.ndarray | None:
+    """Frame `idx` as RGB, decoded sequentially exactly like the matting job reads it."""
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        for _ in range(idx):
+            if not cap.grab():
+                return None
+        ok, bgr = cap.read()
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if ok and bgr is not None else None
+    finally:
+        cap.release()
+
+
+def _count_frames(video_path: Path) -> int:
+    cap = cv2.VideoCapture(str(video_path))
+    n = 0
+    while cap.grab():
+        n += 1
+    cap.release()
+    return n
 
 
 def _has_audio(video_path: Path) -> bool:
@@ -225,6 +251,8 @@ def _register_video(video_path: Path, display_name: str) -> dict[str, Any]:
     cap.release()
     if not ok or bgr is None:
         raise HTTPException(status_code=400, detail="Could not decode first frame from video.")
+    if total <= 0:  # some containers (e.g. webm) do not store a frame count
+        total = _count_frames(video_path)
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
     h, w = rgb.shape[:2]
 
@@ -244,7 +272,10 @@ def _register_video(video_path: Path, display_name: str) -> dict[str, Any]:
         "frames": total,
         "duration": round(total / max(fps, 1e-3), 2),
         "frame0_url": f"/api/session/{sid}/frame0.png",
+        "anchor_idx": 0,
+        "anchor_url": f"/api/session/{sid}/frame0.png",
         "video_url": f"/api/session/{sid}/source",
+        "anchor_png": str(sdir / "frame0.png"),
         "mask_path": None,
         "last_alpha_path": None,
         "last_size": None,
@@ -255,7 +286,14 @@ def _register_video(video_path: Path, display_name: str) -> dict[str, Any]:
     with _GPU_LOCK, torch.inference_mode():
         _sam_for_session(sid)
 
-    return {k: v for k, v in meta.items() if k not in ("video_path", "dir", "mask_path", "last_alpha_path", "last_size")}
+    return _public(meta)
+
+
+_PRIVATE_KEYS = ("video_path", "dir", "anchor_png", "mask_path", "last_alpha_path", "last_size")
+
+
+def _public(meta: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meta.items() if k not in _PRIVATE_KEYS}
 
 
 class PointItem(BaseModel):
@@ -269,6 +307,11 @@ class MaskRequest(BaseModel):
     points: list[PointItem]
 
 
+class AnchorRequest(BaseModel):
+    session_id: str
+    frame: int  # 0-based index of the frame to click the subject on
+
+
 class MatteRequest(BaseModel):
     session_id: str
     profile: str = "lossless"  # "lossless" | "turbo" | "ultra720"
@@ -278,6 +321,7 @@ class MatteRequest(BaseModel):
     r_erode: int = 10
     r_dilate: int = 10
     use_nvenc: bool = True
+    before_anchor: str = "track"  # frames before the mask frame: "track" (backwards) | "empty" (transparent)
 
 
 class ExportRgbaRequest(BaseModel):
@@ -351,6 +395,55 @@ def get_frame0(sid: str):
 @app.get("/api/session/{sid}/source")
 def get_source_video(sid: str):
     return FileResponse(Path(_session(sid)["video_path"]))
+
+
+@app.get("/api/session/{sid}/preview/{idx}.jpg")
+def get_preview(sid: str, idx: int):
+    """Fast (seek-based, may be off by a frame) downscaled frame for scrubbing the timeline."""
+    sess = _session(sid)
+    cap = cv2.VideoCapture(sess["video_path"])
+    cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(idx, sess["frames"] - 1)))
+    ok, bgr = cap.read()
+    cap.release()
+    if not ok or bgr is None:
+        raise HTTPException(status_code=404, detail="Frame not found")
+    h, w = bgr.shape[:2]
+    if w > 1280:
+        bgr = cv2.resize(bgr, (1280, int(round(h * 1280 / w))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    return Response(content=buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+
+
+@app.get("/api/session/{sid}/anchor_{idx}.png")
+def get_anchor(sid: str, idx: int):
+    sess = _session(sid)
+    if idx != sess["anchor_idx"]:
+        raise HTTPException(status_code=404, detail="Not the current mask frame")
+    return FileResponse(sess["anchor_png"], media_type="image/png")
+
+
+@app.post("/api/anchor")
+def set_anchor(req: AnchorRequest) -> dict[str, Any]:
+    """Choose the frame the subject is clicked on. Clears the current mask."""
+    sess = _session(req.session_id)
+    idx = int(req.frame)
+    if idx < 0 or idx >= max(sess["frames"], 1):
+        raise HTTPException(status_code=400, detail=f"Frame must be between 0 and {sess['frames'] - 1}.")
+    sdir = Path(sess["dir"])
+    if idx == 0:
+        anchor_png = sdir / "frame0.png"
+    else:
+        rgb = _read_frame_exact(Path(sess["video_path"]), idx)
+        if rgb is None:
+            raise HTTPException(status_code=400, detail=f"Could not decode frame {idx}.")
+        anchor_png = sdir / f"anchor_{idx}.png"
+        Image.fromarray(rgb).save(anchor_png)
+    sess.update(anchor_idx=idx, anchor_png=str(anchor_png), mask_path=None,
+                anchor_url=f"/api/session/{req.session_id}/" + ("frame0.png" if idx == 0 else f"anchor_{idx}.png"))
+    (sdir / "mask_overlay.png").unlink(missing_ok=True)
+    with _GPU_LOCK, torch.inference_mode():
+        _sam_for_session(req.session_id)
+    return _public(sess)
 
 
 @app.get("/api/session/{sid}/mask_overlay.png")
@@ -427,12 +520,14 @@ def _open_encoder(out_path: Path, w: int, h: int, fps: float, pix_in: str, vcode
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
-def _run_matting_job(job_id: str, req: MatteRequest) -> None:
+def _run_matting_job(job_id: str, req: MatteRequest, snap: dict[str, Any]) -> None:
     job = _JOBS[job_id]
     sess = _SESSIONS[req.session_id]
     sdir = Path(sess["dir"])
     video_path = Path(sess["video_path"])
-    mask_path = Path(sess["mask_path"])
+    mask_path = Path(snap["mask_path"])
+    anchor = int(snap["anchor_idx"])  # frame the mask was drawn on
+    track_back = anchor > 0 and req.before_anchor != "empty"
     use_compile = req.use_compile and CAN_COMPILE
     use_nvenc = req.use_nvenc and HAS_NVENC
 
@@ -460,7 +555,7 @@ def _run_matting_job(job_id: str, req: MatteRequest) -> None:
 
             cap0 = cv2.VideoCapture(str(video_path))
             fps = float(cap0.get(cv2.CAP_PROP_FPS) or 24.0)
-            orig_len = int(cap0.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            orig_len = int(sess["frames"] or cap0.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             ok, first_bgr = cap0.read()
             cap0.release()
             if not ok or first_bgr is None:
@@ -522,16 +617,22 @@ def _run_matting_job(job_id: str, req: MatteRequest) -> None:
                     p_alpha.stdin.write(a_b)
                     p_green.stdin.write(g_b)
 
-            def prep_frame(bgr_arr: np.ndarray) -> torch.Tensor:
+            def shrink(bgr_arr: np.ndarray) -> np.ndarray:
                 rgb = cv2.cvtColor(bgr_arr, cv2.COLOR_BGR2RGB)
                 if rgb.shape[0] != new_h or rgb.shape[1] != new_w:
                     rgb = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+                return rgb
+
+            def to_gpu(rgb: np.ndarray) -> torch.Tensor:
                 t = torch.from_numpy(rgb)
                 if IS_CUDA:
                     t = t.pin_memory().to(DEVICE, non_blocking=True)
                 else:
                     t = t.to(DEVICE)
                 return t.permute(2, 0, 1).float().div_(255.0)
+
+            def prep_frame(bgr_arr: np.ndarray) -> torch.Tensor:
+                return to_gpu(shrink(bgr_arr))
 
             t_all0 = time.perf_counter()
             rt = threading.Thread(target=reader_thread, daemon=True)
@@ -540,57 +641,104 @@ def _run_matting_job(job_id: str, req: MatteRequest) -> None:
             wt.start()
 
             step_ms: list[float] = []
-            frame_idx = 0
+            frame_idx = 0  # frames written
+            back_done = 0  # frames tracked backwards
+            total_work = max(orig_len, 1) + (anchor if track_back else 0)
+
+            def report(stage: str, message: str) -> None:
+                steady = step_ms[8:] if len(step_ms) > 12 else step_ms
+                med = float(np.median(steady)) if steady else 0.0
+                live_fps = (1000.0 / med) if med > 0 else 0.0
+                job.update(
+                    stage=stage,
+                    frame=frame_idx,
+                    total_frames=max(orig_len, frame_idx),
+                    progress=round(min(0.96, (frame_idx + back_done) / total_work), 3),
+                    live_fps=round(live_fps, 1),
+                    ms_per_frame=round(med, 1),
+                    message=f"{message} ({live_fps:.1f} FPS)",
+                )
+
+            def emit(img: torch.Tensor, pha: torch.Tensor) -> None:
+                # img: (3,H,W) in [0,1]; pha: (1,H,W) in [0,1]
+                nonlocal frame_idx
+                com_u8 = (img * pha + bgr_green * (1.0 - pha)).mul_(255.0).round_().clamp_(0, 255).to(torch.uint8)
+                pha_u8 = pha.mul(255.0).round_().clamp_(0, 255).to(torch.uint8)
+                write_q.put((
+                    pha_u8.expand(3, -1, -1).permute(1, 2, 0).contiguous().cpu().numpy().tobytes(),
+                    com_u8.permute(1, 2, 0).contiguous().cpu().numpy().tobytes(),
+                ))
+                frame_idx += 1
+                if frame_idx % 4 == 0 or frame_idx == orig_len:
+                    report("matting", f"Matting frame {frame_idx}/{max(orig_len, frame_idx)}")
+
+            def timed_step(proc: InferenceCore, img: torch.Tensor) -> torch.Tensor:
+                sync()
+                ts = time.perf_counter()
+                pred = proc.output_prob_to_mask(proc.step(img))
+                sync()
+                step_ms.append((time.perf_counter() - ts) * 1000.0)
+                return pred
+
+            def warm(proc: InferenceCore, img: torch.Tensor) -> torch.Tensor:
+                proc.step(img, mask_t, objects=[1])
+                for _ in range(max(1, n_warmup)):
+                    out = proc.step(img, first_frame_pred=True)
+                return proc.output_prob_to_mask(out)
 
             try:
                 with torch.amp.autocast(device_type=DEVICE.type, dtype=torch.float16, enabled=IS_CUDA):
+                    # Frames before the mask frame are held (at working size) until they can be written.
+                    prefix: list[np.ndarray | None] = []
+                    for _ in range(anchor):
+                        f = read_q.get()
+                        if f is None:
+                            raise RuntimeError(f"The video ended before the mask frame ({anchor}).")
+                        prefix.append(shrink(f))
                     f0 = read_q.get()
                     if f0 is None:
-                        raise RuntimeError("Could not read frames from video")
+                        raise RuntimeError("Could not read frames from video" if anchor == 0
+                                           else f"The video ended before the mask frame ({anchor}).")
                     img0 = prep_frame(f0)
-                    job.update(stage="warmup", message=f"Warming up ({n_warmup} steps"
-                               + ("; first run compiles Triton kernels, ~1-2 min)..." if use_compile else ")..."))
-                    processor.step(img0, mask_t, objects=[1])
-                    for _ in range(max(1, n_warmup)):
-                        out0 = processor.step(img0, first_frame_pred=True)
+                    compile_note = "; first run compiles Triton kernels, ~1-2 min)..." if use_compile else ")..."
 
-                    pred = processor.output_prob_to_mask(out0)
+                    if prefix:
+                        back_alpha: list[torch.Tensor | None] = [None] * anchor
+                        if track_back:
+                            # Backward pass: start from the mask frame and walk to frame 0, so a subject that
+                            # walks in (or is partly hidden) before the mask frame is still matted there.
+                            job.update(stage="warmup", message=f"Warming up backward pass ({n_warmup} steps" + compile_note)
+                            proc_b = InferenceCore(model, cfg=cfg)
+                            warm(proc_b, img0)
+                            for i in range(anchor - 1, -1, -1):
+                                pred_b = timed_step(proc_b, to_gpu(prefix[i]))
+                                # out-of-place: pred_b can be a view of the processor's last_mask (its memory input)
+                                back_alpha[i] = pred_b.float().clamp(0.0, 1.0).mul(255.0).round_().to(torch.uint8).cpu()
+                                back_done += 1
+                                if back_done % 4 == 0 or back_done == anchor:
+                                    report("backward", f"Tracking backwards from frame {anchor}: {back_done}/{anchor}")
+                            del proc_b
+                        for i in range(anchor):
+                            img_i = to_gpu(prefix[i])
+                            prefix[i] = None
+                            if back_alpha[i] is not None:
+                                pha_i = back_alpha[i].to(DEVICE).float().div_(255.0).unsqueeze(0)
+                                back_alpha[i] = None
+                            else:  # "empty": the subject is not there yet
+                                pha_i = torch.zeros((1, new_h, new_w), device=DEVICE)
+                            emit(img_i, pha_i)
+                        del prefix, back_alpha
+
+                    job.update(stage="warmup", message=f"Warming up ({n_warmup} steps" + compile_note)
+                    pred = warm(processor, img0)
                     cur_img = img0
                     while True:
-                        pha = pred.float().clamp_(0.0, 1.0).unsqueeze(0)
-                        com_u8 = (cur_img * pha + bgr_green * (1.0 - pha)).mul_(255.0).round_().clamp_(0, 255).to(torch.uint8)
-                        pha_u8 = pha.mul(255.0).round_().clamp_(0, 255).to(torch.uint8)
-                        alpha_rgb = pha_u8.expand(3, -1, -1)
-
-                        write_q.put((
-                            alpha_rgb.permute(1, 2, 0).contiguous().cpu().numpy().tobytes(),
-                            com_u8.permute(1, 2, 0).contiguous().cpu().numpy().tobytes(),
-                        ))
-                        frame_idx += 1
-                        if frame_idx % 4 == 0 or frame_idx == orig_len:
-                            steady = step_ms[8:] if len(step_ms) > 12 else step_ms
-                            med = float(np.median(steady)) if steady else 0.0
-                            live_fps = (1000.0 / med) if med > 0 else 0.0
-                            job.update(
-                                stage="matting",
-                                frame=frame_idx,
-                                total_frames=max(orig_len, frame_idx),
-                                progress=round(min(0.96, frame_idx / max(orig_len, 1)), 3),
-                                live_fps=round(live_fps, 1),
-                                ms_per_frame=round(med, 1),
-                                message=f"Matting frame {frame_idx}/{max(orig_len, frame_idx)} ({live_fps:.1f} FPS)",
-                            )
-
+                        emit(cur_img, pred.float().clamp(0.0, 1.0).unsqueeze(0))
                         nxt = read_q.get()
                         if nxt is None:
                             break
                         cur_img = prep_frame(nxt)
-                        sync()
-                        ts = time.perf_counter()
-                        out_prob = processor.step(cur_img)
-                        pred = processor.output_prob_to_mask(out_prob)
-                        sync()
-                        step_ms.append((time.perf_counter() - ts) * 1000.0)
+                        pred = timed_step(processor, cur_img)
             finally:
                 stop.set()
                 # Drain the reader so it can exit even if it is blocked on a full queue.
@@ -640,6 +788,8 @@ def _run_matting_job(job_id: str, req: MatteRequest) -> None:
                     "compiled": use_compile,
                     "nvenc": use_nvenc,
                     "profile": req.profile,
+                    "mask_frame": anchor,
+                    "before_mask_frame": ("tracked backwards" if track_back else "transparent") if anchor else None,
                 },
                 outputs={
                     "alpha_url": f"/api/session/{req.session_id}/out/{alpha_path.name}",
@@ -699,8 +849,14 @@ def export_rgba(req: ExportRgbaRequest) -> dict[str, Any]:
 def start_matte(req: MatteRequest) -> dict[str, Any]:
     sess = _session(req.session_id)
     if not sess.get("mask_path") or not Path(sess["mask_path"]).is_file():
-        raise HTTPException(status_code=400, detail="Click on the subject on frame 1 first to generate a mask.")
+        raise HTTPException(status_code=400, detail="Click on the subject on the mask frame first to generate a mask.")
+    if req.before_anchor not in ("track", "empty"):
+        raise HTTPException(status_code=400, detail='before_anchor must be "track" or "empty".')
     jid = uuid.uuid4().hex[:12]
+    # Snapshot the mask so picking another frame / clicking while the job is queued does not affect it.
+    job_mask = Path(sess["dir"]) / f"mask_job_{jid}.png"
+    shutil.copyfile(sess["mask_path"], job_mask)
+    snap = {"anchor_idx": sess["anchor_idx"], "mask_path": str(job_mask)}
     _JOBS[jid] = {
         "job_id": jid,
         "status": "queued",
@@ -711,7 +867,7 @@ def start_matte(req: MatteRequest) -> dict[str, Any]:
         "message": "Starting...",
     }
     _ensure_matte_worker()
-    _MATTE_QUEUE.put((jid, req))
+    _MATTE_QUEUE.put((jid, req, snap))
     return _JOBS[jid]
 
 
