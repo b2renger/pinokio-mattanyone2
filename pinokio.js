@@ -2,6 +2,7 @@ module.exports = {
   version: "7.0",
   title: "MatAnyone 2",
   description: "Human video matting: remove the background from videos and images with a few clicks. MatAnyone 2 - Scaling Video Matting via a Learned Quality Evaluator (CVPR 2026) https://github.com/pq-yang/MatAnyone2",
+  icon: "icon.png",
   menu: async (kernel, info) => {
     let installed = info.exists("app/env")
     let running = {

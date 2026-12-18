@@ -1,4 +1,5 @@
 {
+  "icon": "icon.png",
   "links": [{
     "title": "GitHub",
     "value": "https://github.com/pq-yang/MatAnyone2"
